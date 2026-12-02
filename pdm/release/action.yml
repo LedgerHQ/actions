@@ -24,7 +24,9 @@ inputs:
     description: A Github token with proper permissions
     required: true
   increment:
-    description: "Kind of increment (optional: `MAJOR|MINOR|PATCH`)"
+    description: >-
+      Kind of increment (optional: `MAJOR|MINOR|PATCH|DEV`).
+      `DEV` publishes a temporary `<next>.dev<branch hash>` build (JFrog and Docker only, no tag nor release)
     required: false
   group:
     description: Dependency group(s) to install
@@ -105,14 +107,36 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       run: |
         : Bump using commitizen
-        CMD=('pdm' 'bump' '--changelog-to-stdout' '--git-output-to-stderr')
-        if [[ $INPUT_INCREMENT ]]; then
-          CMD+=('--increment' "$INPUT_INCREMENT")
-        fi
-        "${CMD[@]}" > body.md
+        if [[ $INPUT_INCREMENT == "DEV" ]]; then
+          # Dev build: no bump commit, no tag. The version is `<next>.dev<branch hash>`:
+          # stable for a branch, so a rebuild overwrites the previous dev build of the same branch.
+          if [[ $GITHUB_REF_NAME == "$DEFAULT_BRANCH" ]]; then
+            echo "❌ Dev builds are not allowed on the default branch (${DEFAULT_BRANCH}), use a regular release" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if ! NEXT="$(pdm run cz bump --get-next --yes)"; then
+            # Only "no commits to bump" (exit 3) falls back to a patch, anything else is a real error
+            [[ $? -eq 3 ]] || exit 1
+            NEXT="$(pdm run cz bump --get-next --yes --increment PATCH)"
+          fi
+          # shortcut: 6-digit hash, two branches can collide and overwrite each other's dev build; widen the modulus if it happens
+          HASH=$(( $(printf %s "$GITHUB_REF_NAME" | cksum | cut -d' ' -f1) % 1000000 ))
+          REV="${NEXT}.dev${HASH}"
+          TAG=""
+          : > body.md
+          # Dev builds have no tag to read the version from
+          echo "PDM_BUILD_SCM_VERSION=${REV}" >>"$GITHUB_ENV"
+          echo "dev=true" >>"$GITHUB_OUTPUT"
+        else
+          CMD=('pdm' 'bump' '--changelog-to-stdout' '--git-output-to-stderr')
+          if [[ $INPUT_INCREMENT ]]; then
+            CMD+=('--increment' "$INPUT_INCREMENT")
+          fi
+          "${CMD[@]}" > body.md
 
-        REV="$(pdm run cz version --project)"
-        TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo "${REV}")"
+          REV="$(pdm run cz version --project)"
+          TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo "${REV}")"
+        fi
         echo "REVISION=${REV}" >>"$GITHUB_ENV"
         echo "TAG=${TAG}" >>"$GITHUB_ENV"
         echo "version=${REV}" >>"$GITHUB_OUTPUT"
@@ -120,6 +144,7 @@ runs:
       env:
         FORCE_COLOR: 'true'
         INPUT_INCREMENT: ${{ inputs.increment }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       shell: bash
 
     # Build once to publish the same package on every repository
@@ -149,9 +174,15 @@ runs:
         PDM_PUBLISH_REPO: ${{ env.JFROG_URL }}/artifactory/api/pypi/${{ env.JFROG_REPOSITORY }}
         PDM_PUBLISH_USERNAME: ${{ env.JFROG_USER }}
         PDM_PUBLISH_PASSWORD: ${{ env.JFROG_TOKEN }}
+        DIST: ${{ steps.meta.outputs.identifier }}
+        IS_DEV: ${{ steps.bump.outputs.dev }}
         FORCE_COLOR: 'true'
       run: |
         : Push to our internal JFrog Artifactory
+        if [[ $IS_DEV == "true" ]]; then
+          # Overwrite the previous dev build of this branch (404 when there is none)
+          curl -sS -X DELETE -u "${JFROG_USER}:${JFROG_TOKEN}" "${JFROG_URL}/artifactory/${JFROG_REPOSITORY}/${DIST}/${REVISION}" || true
+        fi
         pdm publish --no-build
       shell: bash
 
@@ -169,7 +200,7 @@ runs:
 
     - name: Push to PyPI
       id: pypi
-      if: (inputs.kind == 'lib' || steps.meta.outputs.is_distribution == 'true') && inputs.public == 'true' && env.PDM_PUBLISH_PASSWORD != null
+      if: (inputs.kind == 'lib' || steps.meta.outputs.is_distribution == 'true') && inputs.public == 'true' && env.PDM_PUBLISH_PASSWORD != null && steps.bump.outputs.dev != 'true'
       working-directory: ${{ inputs.working-directory }}
       env:
         PDM_PUBLISH_PASSWORD: ${{ inputs.pypi-token }}
@@ -177,6 +208,21 @@ runs:
       run: |
         : Push to PyPI
         pdm publish --no-build
+      shell: bash
+
+    - name: Delete previous dev Docker images
+      # A dev version is rebuilt in place: JFrog does not overwrite an existing tag
+      if: steps.bump.outputs.dev == 'true' && env.JFROG_DOCKER_REPOSITORY && (steps.meta.outputs.has_docker == 'true' || inputs.extra-docker)
+      run: |
+        : Delete previous dev Docker images
+        for NAME in "${DOCKER_NAME:-${REPO_NAME}}" "${EXTRA_DOCKER}"; do
+          [[ $NAME ]] || continue
+          curl -sS -X DELETE -u "${JFROG_USER}:${JFROG_TOKEN}" "${JFROG_URL}/artifactory/${JFROG_DOCKER_REPOSITORY}/${NAME}/${REVISION}" || true
+        done
+      env:
+        REPO_NAME: ${{ github.event.repository.name }}
+        DOCKER_NAME: ${{ inputs.docker-name }}
+        EXTRA_DOCKER: ${{ inputs.extra-docker }}
       shell: bash
 
     - name: Docker image
@@ -227,7 +273,7 @@ runs:
 
     - name: Documentation
       id: doc
-      if: steps.meta.outputs.has_docs == 'true'
+      if: steps.meta.outputs.has_docs == 'true' && steps.bump.outputs.dev != 'true'
       continue-on-error: true  # Can be manually published after
       uses: LedgerHQ/actions/pdm/doc@main
       with:
@@ -248,6 +294,7 @@ runs:
 
     - name: Push release commit and tag
       id: tag
+      if: steps.bump.outputs.dev != 'true'
       run: |
         : Push release commit and tag
         # Never force: the release commit must fast-forward the branch, otherwise it would drop commits
@@ -257,6 +304,7 @@ runs:
 
     - name: Github Release
       id: release
+      if: steps.bump.outputs.dev != 'true'
       continue-on-error: true  # Can be manually published after
       uses: softprops/action-gh-release@v3
       with:
@@ -271,9 +319,15 @@ runs:
 
     - name: Publish summary
       continue-on-error: true
+      env:
+        IS_DEV: ${{ steps.bump.outputs.dev }}
       run: |
         : Publish summary
-        echo "🚀 [Version ${{ env.REVISION }} (${{ env.TAG }})](${{ steps.release.outputs.url }}) has been published" | tee -a $GITHUB_STEP_SUMMARY
+        if [[ $IS_DEV == "true" ]]; then
+          echo "🧪 Dev build \`${REVISION}\` has been published (package and Docker image only)" | tee -a $GITHUB_STEP_SUMMARY
+        else
+          echo "🚀 [Version ${{ env.REVISION }} (${{ env.TAG }})](${{ steps.release.outputs.url }}) has been published" | tee -a $GITHUB_STEP_SUMMARY
+        fi
       shell: bash
 
     #################################################################################################
