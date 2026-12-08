@@ -1,0 +1,42 @@
+name: Test pdm/licenses action
+
+on:
+  pull_request:
+    paths: ["pdm/licenses/**", ".github/workflows/pdm-licenses.yml"]
+  push:
+    branches: [main]
+    paths: ["pdm/licenses/**", ".github/workflows/pdm-licenses.yml"]
+
+permissions: {}
+
+jobs:
+  test-pdm-licenses:
+    name: Test pdm/licenses
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Test check.py
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "pdm/licenses")
+          from check import evaluate
+
+          exc = {"certifi": {"Mozilla Public License 2.0 (MPL 2.0)"}, "hidapi": {"BSD License", "GNU General Public License v3 (GPLv3)"}}
+          assert not evaluate([
+              {"Name": "httpx", "Version": "0.28.1", "License": "BSD-3-Clause"},
+              {"Name": "pycryptodome", "Version": "3.21.0", "License": "BSD License; Public Domain"},
+              {"Name": "certifi", "Version": "2026.1.1", "License": "Mozilla Public License 2.0 (MPL 2.0)"},
+          ], exc)
+          assert evaluate([{"Name": "bad", "Version": "1.0", "License": "UNKNOWN"}], exc)
+          assert evaluate([{"Name": "dual", "Version": "1.0", "License": "MIT; SSPL-1.0"}], exc)
+          assert evaluate([{"Name": "certifi", "Version": "1.0", "License": "MIT"}], exc)
+          assert evaluate([{"Name": "hidapi", "Version": "1.0", "License": "BSD License"}], exc)
+          assert evaluate([], exc)
+          print("All 6 test cases passed.")
+          PY
