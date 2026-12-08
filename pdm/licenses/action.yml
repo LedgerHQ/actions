@@ -1,0 +1,97 @@
+name: Check production dependency licenses
+description: Fail-closed license compliance check for Python PDM production dependencies using pip-licenses
+
+inputs:
+  python-version:
+    description: Python version to use (defaults to pyproject.toml requires-python)
+    required: false
+    default: ''
+  working-directory:
+    description: Working directory for the PDM project (relative to repo root)
+    required: false
+    default: '.'
+  exceptions:
+    description: >-
+      JSON object mapping normalized package names to exact lists of allowed license strings
+      (e.g. '{"certifi": ["Mozilla Public License 2.0 (MPL 2.0)"]}'). Fails if a listed package changes license.
+    required: false
+    default: '{}'
+  extra-allow:
+    description: JSON array of additional globally allowed license strings
+    required: false
+    default: '[]'
+  pip-licenses-version:
+    description: Exact pip-licenses version to install
+    required: false
+    default: '5.5.5'
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
+
+    - name: Set up PDM
+      uses: pdm-project/setup-pdm@544d7237314ee09c256785bd360f6b30add38b37 # v4
+      with:
+        python-version: ${{ inputs.python-version }}
+        python-version-file: ${{ inputs.python-version == '' && format('{0}/pyproject.toml', inputs.working-directory) || '' }}
+        cache: false
+
+    - name: Detect JFrog requirement
+      id: detect
+      working-directory: ${{ inputs.working-directory }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -n "${JFROG_REPOSITORY:-}" ] || grep -q "jfrog" pyproject.toml; then
+          echo "has_jfrog=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "has_jfrog=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Login to JFrog Artifactory
+      if: steps.detect.outputs.has_jfrog == 'true'
+      id: jfrog-login
+      uses: LedgerHQ/actions-security/actions/jfrog-login@b9e0f8af18a3db56e133a46ccf83499c8279508e # actions/jfrog-login-1
+
+    - name: Install prod dependencies and pip-licenses
+      working-directory: ${{ inputs.working-directory }}
+      shell: bash
+      env:
+        HAS_JFROG: ${{ steps.detect.outputs.has_jfrog }}
+        JFROG_USER: ${{ steps.jfrog-login.outputs.oidc-user }}
+        JFROG_TOKEN: ${{ steps.jfrog-login.outputs.oidc-token }}
+        JFROG_DOMAIN: ${{ steps.jfrog-login.outputs.jfrog-domain }}
+        JFROG_URL: ${{ steps.jfrog-login.outputs.jfrog-url }}
+        PIP_LICENSES_VERSION: ${{ inputs.pip-licenses-version }}
+      run: |
+        set -euo pipefail
+        umask 077
+        trap 'rm -f "$HOME/.netrc"; rm -rf "$HOME/.jfrog"' EXIT
+
+        PIP_INDEX_ARGS=()
+        if [ "$HAS_JFROG" = "true" ]; then
+          printf 'machine %s\n  login %s\n  password %s\n' \
+            "$JFROG_DOMAIN" "$JFROG_USER" "$JFROG_TOKEN" > "$HOME/.netrc"
+          if [ -n "${JFROG_REPOSITORY:-}" ]; then
+            PIP_INDEX_ARGS=(--index-url "${JFROG_URL}/api/pypi/${JFROG_REPOSITORY}/simple")
+          fi
+        fi
+
+        rm -rf .venv
+        pdm lock --check
+        pdm sync --prod --no-self --clean
+
+        python -m pip install --quiet "${PIP_INDEX_ARGS[@]}" \
+          "pip-licenses==${PIP_LICENSES_VERSION}"
+
+    - name: Check production dependency licenses
+      working-directory: ${{ inputs.working-directory }}
+      shell: bash
+      env:
+        EXCEPTIONS_JSON: ${{ inputs.exceptions }}
+        EXTRA_ALLOW_JSON: ${{ inputs.extra-allow }}
+      run: python3 "${GITHUB_ACTION_PATH}/check.py"
