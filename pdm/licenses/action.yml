@@ -8,6 +8,10 @@ inputs:
       (e.g. '{"certifi": ["Mozilla Public License 2.0 (MPL 2.0)"]}'). Fails if a listed package changes license.
     required: false
     default: '{}'
+  pip-licenses-version:
+    description: Version of pip-licenses to install
+    required: false
+    default: '5.5.5'
 
 runs:
   using: composite
@@ -32,6 +36,7 @@ runs:
         JFROG_TOKEN: ${{ steps.jfrog-login.outputs.oidc-token }}
         JFROG_DOMAIN: ${{ steps.jfrog-login.outputs.jfrog-domain }}
         JFROG_URL: ${{ steps.jfrog-login.outputs.jfrog-url }}
+        PIP_LICENSES_VERSION: ${{ inputs.pip-licenses-version }}
       run: |
         set -euo pipefail
         umask 077
@@ -47,7 +52,7 @@ runs:
         rm -rf .venv
         pdm lock --check
         pdm sync --prod --no-self --clean
-        python -m pip install --quiet "${PIP_ARGS[@]}" "pip-licenses==5.5.5"
+        python -m pip install --quiet "${PIP_ARGS[@]}" "pip-licenses==${PIP_LICENSES_VERSION}"
 
     - name: Check production dependency licenses
       shell: bash
