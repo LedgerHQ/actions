@@ -39,7 +39,7 @@ ALLOW = frozenset({
     "The Unlicense (Unlicense)",
 })
 
-SAFE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP")
+SAFE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "TMPDIR", "TEMP", "TMP")
 
 
 def norm(name: str) -> str:
