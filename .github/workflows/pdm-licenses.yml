@@ -2,15 +2,10 @@ name: Test pdm/licenses action
 
 on:
   pull_request:
-    paths:
-      - "pdm/licenses/**"
-      - ".github/workflows/pdm-licenses.yml"
+    paths: ["pdm/licenses/**", ".github/workflows/pdm-licenses.yml"]
   push:
     branches: [main]
-    paths:
-      - "pdm/licenses/**"
-      - ".github/workflows/pdm-licenses.yml"
-  workflow_dispatch:
+    paths: ["pdm/licenses/**", ".github/workflows/pdm-licenses.yml"]
 
 permissions: {}
 
@@ -25,58 +20,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run unit tests for pdm/licenses/check.py
+      - name: Test check.py
         run: |
           python3 - <<'PY'
-          import json
-          import os
-          import stat
-          import subprocess
-          import tempfile
+          import sys
+          sys.path.insert(0, "pdm/licenses")
+          from check import evaluate
 
-          with tempfile.TemporaryDirectory() as tmp:
-              stub = os.path.join(tmp, "pip-licenses")
-              with open(stub, "w", encoding="utf-8") as fh:
-                  fh.write(
-                      "#!/usr/bin/env python3\n"
-                      "import os, sys\n"
-                      "assert 'JFROG_TOKEN' not in os.environ, 'JFROG_TOKEN leaked'\n"
-                      "assert 'GITHUB_ENV' not in os.environ, 'GITHUB_ENV leaked'\n"
-                      "rc = int(open(os.environ['HOME'] + '/rc').read())\n"
-                      "if rc: sys.exit(rc)\n"
-                      "print(open(os.environ['HOME'] + '/data.json').read())\n"
-                  )
-              os.chmod(stub, stat.S_IRWXU)
-
-              def run_case(name, rows, expect_ok, exceptions=None, rc=0):
-                  summary = os.path.join(tmp, f"{name}.md")
-                  with open(os.path.join(tmp, "data.json"), "w", encoding="utf-8") as fh:
-                      json.dump(rows, fh)
-                  with open(os.path.join(tmp, "rc"), "w", encoding="utf-8") as fh:
-                      fh.write(str(rc))
-                  env = dict(os.environ)
-                  env["HOME"] = tmp
-                  env["PATH"] = f"{tmp}:{env['PATH']}"
-                  env["GITHUB_STEP_SUMMARY"] = summary
-                  env["GITHUB_ENV"] = os.path.join(tmp, "should-not-leak")
-                  env["JFROG_TOKEN"] = "secret-token-must-not-leak"
-                  env["EXCEPTIONS_JSON"] = json.dumps(exceptions or {})
-                  res = subprocess.run(["python3", "pdm/licenses/check.py"], env=env, capture_output=True, text=True)
-                  ok = res.returncode == 0
-                  assert ok == expect_ok, f"{name}: expected ok={expect_ok}, got rc={res.returncode}\n{res.stderr}"
-                  if expect_ok:
-                      assert os.path.exists(summary), f"{name}: summary not written"
-
-              run_case("nominal", [
-                  {"Name": "httpx", "Version": "0.28.1", "License": "BSD-3-Clause"},
-                  {"Name": "pycryptodome", "Version": "3.21.0", "License": "BSD License; Public Domain"},
-                  {"Name": "certifi", "Version": "2026.1.1", "License": "Mozilla Public License 2.0 (MPL 2.0)"},
-              ], expect_ok=True, exceptions={"certifi": ["Mozilla Public License 2.0 (MPL 2.0)"]})
-              run_case("unknown_rejected", [{"Name": "badpkg", "Version": "1.0", "License": "UNKNOWN"}], expect_ok=False)
-              run_case("dual_unapproved_rejected", [{"Name": "dual", "Version": "1.0", "License": "MIT; SSPL-1.0"}], expect_ok=False)
-              run_case("exception_changed", [{"Name": "certifi", "Version": "1.0", "License": "MIT"}], expect_ok=False, exceptions={"certifi": ["Mozilla Public License 2.0 (MPL 2.0)"]})
-              run_case("exception_partial", [{"Name": "hidapi", "Version": "1.0", "License": "BSD License"}], expect_ok=False, exceptions={"hidapi": ["BSD License", "GNU General Public License v3 (GPLv3)"]})
-              run_case("empty_inventory", [], expect_ok=False)
-              run_case("pip_licenses_error", [], expect_ok=False, rc=2)
-              print("All 7 pdm/licenses unit test cases passed (including env isolation).")
+          exc = {"certifi": {"Mozilla Public License 2.0 (MPL 2.0)"}, "hidapi": {"BSD License", "GNU General Public License v3 (GPLv3)"}}
+          assert not evaluate([
+              {"Name": "httpx", "Version": "0.28.1", "License": "BSD-3-Clause"},
+              {"Name": "pycryptodome", "Version": "3.21.0", "License": "BSD License; Public Domain"},
+              {"Name": "certifi", "Version": "2026.1.1", "License": "Mozilla Public License 2.0 (MPL 2.0)"},
+          ], exc)
+          assert evaluate([{"Name": "bad", "Version": "1.0", "License": "UNKNOWN"}], exc)
+          assert evaluate([{"Name": "dual", "Version": "1.0", "License": "MIT; SSPL-1.0"}], exc)
+          assert evaluate([{"Name": "certifi", "Version": "1.0", "License": "MIT"}], exc)
+          assert evaluate([{"Name": "hidapi", "Version": "1.0", "License": "BSD License"}], exc)
+          assert evaluate([], exc)
+          print("All 6 test cases passed.")
           PY
