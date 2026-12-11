@@ -1,0 +1,87 @@
+name: Set up Run Excellence Toolkit
+description: Install a pinned Run Excellence Toolkit and validate repository configuration
+
+inputs:
+  toolkit-ref:
+    description: Run Excellence Toolkit tag or branch to install
+    required: true
+  toolkit-repository:
+    description: GitHub repository containing the Run Excellence Toolkit
+    default: LedgerHQ/run-excellence-toolkit
+  github-token:
+    description: Token that can read the toolkit repository
+    default: ${{ github.token }}
+  config-path:
+    description: Repository-relative RunbookConfiguration path
+    default: .runbook.yaml
+  validate-config:
+    description: Validate config-path after installing the CLI
+    default: "true"
+
+outputs:
+  toolkit-root:
+    description: Temporary checkout of the pinned toolkit source
+    value: ${{ steps.prepare.outputs.toolkit-root }}
+  runbook-command:
+    description: Absolute path to the installed runbook CLI
+    value: ${{ steps.install.outputs.runbook-command }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check out pinned toolkit source
+      id: prepare
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TOOLKIT_REF: ${{ inputs.toolkit-ref }}
+        TOOLKIT_REPOSITORY: ${{ inputs.toolkit-repository }}
+      run: |
+        if [[ ! "${TOOLKIT_REF}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${TOOLKIT_REF}" = -* ]]; then
+          echo "Unsafe or unsupported toolkit ref: ${TOOLKIT_REF}" >&2
+          exit 1
+        fi
+        if [[ ! "${TOOLKIT_REPOSITORY}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "Unsafe or unsupported toolkit repository: ${TOOLKIT_REPOSITORY}" >&2
+          exit 1
+        fi
+
+        TOOLKIT_ROOT="${RUNNER_TEMP}/run-excellence-toolkit-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+        if [ -e "${TOOLKIT_ROOT}" ]; then
+          echo "Temporary toolkit path already exists: ${TOOLKIT_ROOT}" >&2
+          exit 1
+        fi
+        gh repo clone "${TOOLKIT_REPOSITORY}" "${TOOLKIT_ROOT}" -- \
+          --branch "${TOOLKIT_REF}" \
+          --depth 1 \
+          --no-tags
+        echo "toolkit-root=${TOOLKIT_ROOT}" >> "${GITHUB_OUTPUT}"
+
+    - name: Set up isolated Python runtime
+      uses: astral-sh/setup-uv@v9.0.0
+      with:
+        python-version: "3.11"
+        enable-cache: true
+
+    - name: Install pinned toolkit CLI
+      id: install
+      shell: bash
+      env:
+        CONFIG_PATH: ${{ inputs.config-path }}
+        TOOLKIT_ROOT: ${{ steps.prepare.outputs.toolkit-root }}
+        VALIDATE_CONFIG: ${{ inputs.validate-config }}
+      run: |
+        TOOL_BIN="${RUNNER_TEMP}/run-excellence-bin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+        mkdir -p "${TOOL_BIN}"
+        UV_TOOL_BIN_DIR="${TOOL_BIN}" uv tool install --python 3.11 --force "${TOOLKIT_ROOT}"
+        RUNBOOK_COMMAND="${TOOL_BIN}/runbook"
+        "${RUNBOOK_COMMAND}" --help >/dev/null
+        echo "${TOOL_BIN}" >> "${GITHUB_PATH}"
+        echo "runbook-command=${RUNBOOK_COMMAND}" >> "${GITHUB_OUTPUT}"
+
+        if [ "${VALIDATE_CONFIG}" = "true" ]; then
+          "${RUNBOOK_COMMAND}" validate-config --config "${CONFIG_PATH}"
+        elif [ "${VALIDATE_CONFIG}" != "false" ]; then
+          echo "validate-config must be 'true' or 'false'." >&2
+          exit 1
+        fi
