@@ -1,0 +1,61 @@
+name: Check production dependency licenses
+description: Fail-closed license compliance check for Python PDM production dependencies
+
+inputs:
+  exceptions:
+    description: >-
+      JSON object mapping normalized package names to exact lists of allowed license strings
+      (e.g. '{"certifi": ["Mozilla Public License 2.0 (MPL 2.0)"]}'). Fails if a listed package changes license.
+    required: false
+    default: '{}'
+  pip-licenses-version:
+    description: Version of pip-licenses to install
+    required: false
+    default: '5.5.5'
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
+
+    - uses: pdm-project/setup-pdm@544d7237314ee09c256785bd360f6b30add38b37 # v4
+      with:
+        python-version-file: pyproject.toml
+        cache: false
+
+    - if: env.JFROG_REPOSITORY != ''
+      id: jfrog-login
+      uses: LedgerHQ/actions-security/actions/jfrog-login@b9e0f8af18a3db56e133a46ccf83499c8279508e # actions/jfrog-login-1
+
+    - name: Install prod dependencies and pip-licenses
+      shell: bash
+      env:
+        JFROG_USER: ${{ steps.jfrog-login.outputs.oidc-user }}
+        JFROG_TOKEN: ${{ steps.jfrog-login.outputs.oidc-token }}
+        JFROG_DOMAIN: ${{ steps.jfrog-login.outputs.jfrog-domain }}
+        JFROG_URL: ${{ steps.jfrog-login.outputs.jfrog-url }}
+        PIP_LICENSES_VERSION: ${{ inputs.pip-licenses-version }}
+      run: |
+        set -euo pipefail
+        umask 077
+        trap 'rm -f "$HOME/.netrc"; rm -rf "$HOME/.jfrog"' EXIT
+
+        PIP_ARGS=()
+        if [ -n "${JFROG_REPOSITORY:-}" ]; then
+          printf 'machine %s\n  login %s\n  password %s\n' \
+            "$JFROG_DOMAIN" "$JFROG_USER" "$JFROG_TOKEN" > "$HOME/.netrc"
+          PIP_ARGS=(--index-url "${JFROG_URL}/artifactory/api/pypi/${JFROG_REPOSITORY}/simple")
+        fi
+
+        rm -rf .venv
+        pdm lock --check
+        pdm sync --prod --no-self --clean
+        python -m pip install --quiet "${PIP_ARGS[@]}" "pip-licenses==${PIP_LICENSES_VERSION}"
+
+    - name: Check production dependency licenses
+      shell: bash
+      env:
+        EXCEPTIONS_JSON: ${{ inputs.exceptions }}
+      run: python3 "${GITHUB_ACTION_PATH}/check.py"
