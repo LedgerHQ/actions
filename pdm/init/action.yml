@@ -179,6 +179,14 @@ runs:
       if: (steps.detect.outputs.has_jfrog == 'true' || env.JFROG_REPOSITORY) && !env.JFROG_TOKEN
       uses: LedgerHQ/actions-security/actions/jfrog-login@actions/jfrog-login-1
 
+    - name: Create netrc for JFrog Artifactory
+      if: env.JFROG_TOKEN && env.JFROG_DOMAIN
+      run: |
+        : Create netrc for JFrog Artifactory
+        umask 077
+        printf 'machine %s\n  login %s\n  password %s\n' "${JFROG_DOMAIN}" "${JFROG_USER}" "${JFROG_TOKEN}" > ~/.netrc
+      shell: bash
+
     - name: Set up Python and PDM
       id: setup-pdm
       if: steps.detect.outputs.use_uv != 'true'
