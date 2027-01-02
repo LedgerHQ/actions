@@ -1,0 +1,196 @@
+name: Publish accepted service runbook to Confluence
+description: Validate accepted source freshness, publish deterministic ADF, and verify the Confluence page
+
+inputs:
+  default-branch:
+    description: Branch containing the latest accepted runbook
+    default: main
+  config-path:
+    description: Repository-relative RunbookConfiguration path
+    default: .runbook.yaml
+  runbook-id:
+    description: Runbook ID; required when configuration contains multiple runbooks
+    default: ""
+  publication-destination:
+    description: Explicit Confluence page:<URL/ID> or parent:<URL/ID>
+    required: true
+  confluence-cloud-id:
+    description: Atlassian Cloud site UUID for the scoped-token API gateway
+    required: true
+  confluence-email:
+    description: Email of the account owning the Confluence API token
+    required: true
+  confluence-api-token:
+    description: Scoped Confluence API token; pass a GitHub Actions secret
+    required: true
+  runbook-command:
+    description: Installed Run Excellence Toolkit CLI
+    default: runbook
+
+outputs:
+  status:
+    description: Publication status (created, updated, unchanged, or reconciled)
+    value: ${{ steps.result.outputs.status }}
+  page-url:
+    description: URL of the published Confluence page
+    value: ${{ steps.result.outputs.page-url }}
+  version:
+    description: Verified Confluence page version
+    value: ${{ steps.result.outputs.version }}
+  source-commit:
+    description: Accepted source commit used for publication
+    value: ${{ steps.source.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Require publication from the default branch
+      shell: bash
+      env:
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+      run: |
+        if [ "${GITHUB_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+          echo "Confluence publication must run from the default branch workflow." >&2
+          exit 1
+        fi
+
+    - name: Resolve accepted source commit
+      shell: bash
+      id: source
+      env:
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+      run: |
+        git check-ref-format "refs/heads/${DEFAULT_BRANCH}"
+        SOURCE_COMMIT=$(git rev-parse HEAD)
+        git fetch --no-tags origin \
+          "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+        if ! git merge-base --is-ancestor \
+          "${SOURCE_COMMIT}" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
+          echo "The selected source commit is not accepted on ${DEFAULT_BRANCH}." >&2
+          exit 1
+        fi
+        echo "commit=${SOURCE_COMMIT}" >> "${GITHUB_OUTPUT}"
+
+    - name: Resolve configured artifact paths
+      shell: bash
+      id: paths
+      env:
+        RUNBOOK_COMMAND: ${{ inputs.runbook-command }}
+        CONFIG_PATH: ${{ inputs.config-path }}
+        RUNBOOK_ID: ${{ inputs.runbook-id }}
+      run: |
+        ARGS=(describe-config --config "${CONFIG_PATH}")
+        if [ -n "${RUNBOOK_ID}" ]; then
+          ARGS+=(--runbook-id "${RUNBOOK_ID}")
+        fi
+        CONFIGURED=$("${RUNBOOK_COMMAND}" "${ARGS[@]}")
+        echo "canonical=$(jq --raw-output '.canonical' <<< "${CONFIGURED}")" >> "${GITHUB_OUTPUT}"
+        echo "markdown=$(jq --raw-output '.markdown' <<< "${CONFIGURED}")" >> "${GITHUB_OUTPUT}"
+
+    - name: Require latest accepted runbook
+      shell: bash
+      env:
+        CANONICAL_PATH: ${{ steps.paths.outputs.canonical }}
+        CONFIG_PATH: ${{ inputs.config-path }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+      run: |
+        git fetch --no-tags origin \
+          "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+        if ! git diff --quiet \
+          "${SOURCE_COMMIT}" "refs/remotes/origin/${DEFAULT_BRANCH}" \
+          -- "${CONFIG_PATH}" "${CANONICAL_PATH}"; then
+          echo "A newer runbook or configuration exists; refusing obsolete publication." >&2
+          exit 1
+        fi
+
+    - name: Validate and render Confluence publication artifacts
+      shell: bash
+      id: payload
+      env:
+        RUNBOOK_COMMAND: ${{ inputs.runbook-command }}
+        CONFIG_PATH: ${{ inputs.config-path }}
+        DESTINATION: ${{ inputs.publication-destination }}
+        RUNBOOK_ID: ${{ inputs.runbook-id }}
+        SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+      run: |
+        ARGS=(publication-payload --format confluence \
+          --config "${CONFIG_PATH}" \
+          --source-commit "${SOURCE_COMMIT}" \
+          --destination "${DESTINATION}" \
+          --adf-output runbook-publication/service-playbook.adf.json \
+          --payload-output runbook-publication/service-playbook-publication.json)
+        if [ -n "${RUNBOOK_ID}" ]; then
+          ARGS+=(--runbook-id "${RUNBOOK_ID}")
+        fi
+        "${RUNBOOK_COMMAND}" "${ARGS[@]}"
+
+    - name: Upload verified publication inputs
+      uses: actions/upload-artifact@v7
+      with:
+        name: service-playbook-publication-${{ steps.source.outputs.commit }}
+        path: |
+          runbook-publication/service-playbook-publication.json
+          runbook-publication/service-playbook.adf.json
+          ${{ steps.paths.outputs.canonical }}
+          ${{ steps.paths.outputs.markdown }}
+        if-no-files-found: error
+
+    - name: Publish and verify the Confluence page
+      shell: bash
+      id: publish
+      env:
+        RUNBOOK_COMMAND: ${{ inputs.runbook-command }}
+        CONFIG_PATH: ${{ inputs.config-path }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        DESTINATION: ${{ inputs.publication-destination }}
+        RUNBOOK_ID: ${{ inputs.runbook-id }}
+        SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        CONFLUENCE_CLOUD_ID: ${{ inputs.confluence-cloud-id }}
+        CONFLUENCE_EMAIL: ${{ inputs.confluence-email }}
+        CONFLUENCE_API_TOKEN: ${{ inputs.confluence-api-token }}
+      run: |
+        ARGS=(publish-confluence --config "${CONFIG_PATH}" \
+          --source-commit "${SOURCE_COMMIT}" \
+          --default-branch "${DEFAULT_BRANCH}" \
+          --destination "${DESTINATION}" \
+          --cloud-id "${CONFLUENCE_CLOUD_ID}" \
+          --payload runbook-publication/service-playbook-publication.json \
+          --result-output runbook-publication/result.json)
+        if [ -n "${RUNBOOK_ID}" ]; then
+          ARGS+=(--runbook-id "${RUNBOOK_ID}")
+        fi
+        "${RUNBOOK_COMMAND}" "${ARGS[@]}"
+
+    - name: Expose verified publication result
+      id: result
+      shell: bash
+      run: |
+        {
+          echo "status=$(jq --raw-output '.status' runbook-publication/result.json)"
+          echo "page-url=$(jq --raw-output '.page_url' runbook-publication/result.json)"
+          echo "version=$(jq --raw-output '.version' runbook-publication/result.json)"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Upload publication result
+      if: always() && steps.publish.outcome == 'success'
+      uses: actions/upload-artifact@v7
+      with:
+        name: service-playbook-publication-result-${{ steps.source.outputs.commit }}
+        path: runbook-publication/result.json
+        if-no-files-found: error
+
+    - name: Summarize publication
+      shell: bash
+      if: always()
+      env:
+        PUBLICATION_OUTCOME: ${{ steps.publish.outcome }}
+      run: |
+        if [ "${PUBLICATION_OUTCOME}" = "success" ]; then
+          jq --raw-output \
+            '"Confluence publication: \(.status)\n\n[Open runbook](\(.page_url))\n\nPage version: \(.version)\nSource: \(.source_commit)"' \
+            runbook-publication/result.json >> "${GITHUB_STEP_SUMMARY}"
+        else
+          echo "Confluence publication did not complete successfully. Check the failed step and publication inputs before retrying." \
+            >> "${GITHUB_STEP_SUMMARY}"
+        fi

@@ -1,0 +1,72 @@
+name: Build Runbook Pages Site
+description: Render checked runbook Markdown and immutable history as a standalone static site
+
+inputs:
+  config-path:
+    description: Repository-relative RunbookConfiguration path
+    default: .runbook.yaml
+  runbook-id:
+    description: Runbook ID; required when configuration contains multiple runbooks
+    default: ""
+  output-directory:
+    description: Empty directory where the static site will be written
+    required: true
+  runbook-command:
+    description: Installed Run Excellence Toolkit CLI
+    default: runbook
+  accepted-default-branch:
+    description: When set, require HEAD to equal this branch before building publishable content
+    default: ""
+
+outputs:
+  site-directory:
+    description: Directory containing the generated static site
+    value: ${{ steps.build.outputs.site-directory }}
+
+runs:
+  using: composite
+  steps:
+    - name: Require latest accepted source for publication
+      if: inputs.accepted-default-branch != ''
+      shell: bash
+      env:
+        DEFAULT_BRANCH: ${{ inputs.accepted-default-branch }}
+      run: |
+        if [[ ! "${DEFAULT_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${DEFAULT_BRANCH}" = -* ]]; then
+          echo "Unsafe or unsupported default branch: ${DEFAULT_BRANCH}" >&2
+          exit 1
+        fi
+        git check-ref-format "refs/heads/${DEFAULT_BRANCH}"
+        git fetch --no-tags origin -- \
+          "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+        SOURCE_COMMIT=$(git rev-parse HEAD)
+        DEFAULT_COMMIT=$(git rev-parse "refs/remotes/origin/${DEFAULT_BRANCH}")
+        if [ "${SOURCE_COMMIT}" != "${DEFAULT_COMMIT}" ]; then
+          echo "Pages publication accepts only the current ${DEFAULT_BRANCH} commit." >&2
+          exit 1
+        fi
+
+    - name: Build static runbook site
+      id: build
+      shell: bash
+      env:
+        CONFIG_PATH: ${{ inputs.config-path }}
+        OUTPUT_DIRECTORY: ${{ inputs.output-directory }}
+        RUNBOOK_COMMAND: ${{ inputs.runbook-command }}
+        RUNBOOK_ID: ${{ inputs.runbook-id }}
+      run: |
+        if [ -e "${OUTPUT_DIRECTORY}" ] && [ ! -d "${OUTPUT_DIRECTORY}" ]; then
+          echo "Runbook site output exists and is not a directory: ${OUTPUT_DIRECTORY}" >&2
+          exit 1
+        fi
+        if [ -d "${OUTPUT_DIRECTORY}" ] && [ -n "$(find "${OUTPUT_DIRECTORY}" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+          echo "Runbook site output directory must be empty: ${OUTPUT_DIRECTORY}" >&2
+          exit 1
+        fi
+
+        ARGS=(build-pages-site --config "${CONFIG_PATH}" --site-output "${OUTPUT_DIRECTORY}")
+        if [ -n "${RUNBOOK_ID}" ]; then
+          ARGS+=(--runbook-id "${RUNBOOK_ID}")
+        fi
+        "${RUNBOOK_COMMAND}" "${ARGS[@]}"
+        echo "site-directory=${OUTPUT_DIRECTORY}" >> "${GITHUB_OUTPUT}"

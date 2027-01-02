@@ -1,0 +1,55 @@
+name: Check service runbook
+description: Validate deterministic runbook artifacts and immutable accepted YAML history
+
+inputs:
+  config-path:
+    description: Repository-relative RunbookConfiguration path
+    default: .runbook.yaml
+  runbook-id:
+    description: Runbook ID; required when configuration contains multiple runbooks
+    default: ""
+  history-base-ref:
+    description: Accepted base commit SHA used to enforce immutable YAML history
+    default: ""
+  allow-missing:
+    description: Permit a missing canonical YAML only during initial bootstrap
+    default: "false"
+  runbook-command:
+    description: Installed Run Excellence Toolkit CLI
+    default: runbook
+
+runs:
+  using: composite
+  steps:
+    - name: Validate deterministic runbook artifacts
+      shell: bash
+      env:
+        RUNBOOK_COMMAND: ${{ inputs.runbook-command }}
+        ALLOW_MISSING: ${{ inputs.allow-missing }}
+        CONFIG_PATH: ${{ inputs.config-path }}
+        HISTORY_BASE_REF: ${{ inputs.history-base-ref }}
+        RUNBOOK_ID: ${{ inputs.runbook-id }}
+      run: |
+        ARGS=(check --config "${CONFIG_PATH}")
+        if [ -n "${RUNBOOK_ID}" ]; then
+          ARGS+=(--runbook-id "${RUNBOOK_ID}")
+        fi
+        if [ "${ALLOW_MISSING}" != "true" ] && [ "${ALLOW_MISSING}" != "false" ]; then
+          echo "allow-missing must be true or false." >&2
+          exit 1
+        fi
+        if [ "${ALLOW_MISSING}" = "true" ]; then
+          ARGS+=(--allow-missing)
+        fi
+        if [ -n "${HISTORY_BASE_REF}" ]; then
+          if [[ ! "${HISTORY_BASE_REF}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "History base ref must be a full commit SHA." >&2
+            exit 1
+          fi
+          if ! git cat-file -e "${HISTORY_BASE_REF}^{commit}"; then
+            echo "History base commit is not available: ${HISTORY_BASE_REF}" >&2
+            exit 1
+          fi
+          ARGS+=(--history-base-ref "${HISTORY_BASE_REF}")
+        fi
+        "${RUNBOOK_COMMAND}" "${ARGS[@]}"

@@ -1,0 +1,264 @@
+name: Maintain service runbook
+description: Ask Cairn to maintain a runbook through a labeled draft PR and notify Slack only for a new PR
+
+inputs:
+  target-ref:
+    description: Release tag, branch, or commit to verify
+    required: true
+  default-branch:
+    description: Checked-out branch from which the documentation PR is created
+    default: main
+  config-path:
+    description: Repository-relative RunbookConfiguration path
+    default: .runbook.yaml
+  toolkit-root:
+    description: Toolkit source directory returned by runbook/setup
+    required: true
+  toolkit-ref:
+    description: Pinned toolkit tag installed by runbook/setup
+    required: true
+  toolkit-repository:
+    description: Repository containing the Run Excellence Toolkit
+    default: LedgerHQ/run-excellence-toolkit
+  slack-channel-id:
+    description: Slack channel ID notified when a draft PR is created
+    required: true
+  cairn-url:
+    description: Cairn API URL
+    required: true
+  cairn-token:
+    description: Cairn authentication token; pass a GitHub Actions secret
+    required: true
+  github-token:
+    description: Token used to resolve releases, find PRs, and apply the existing label
+    default: ${{ github.token }}
+  pull-request-label:
+    description: Existing label applied to generated runbook PRs
+    default: runbook
+
+outputs:
+  pull-request-created:
+    description: Whether this invocation created a new draft runbook PR
+    value: ${{ steps.created-pr.outputs.created }}
+  pull-request-number:
+    description: Number of the newly created PR, if any
+    value: ${{ steps.created-pr.outputs.number }}
+  pull-request-url:
+    description: URL of the newly created PR, if any
+    value: ${{ steps.created-pr.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve target revision
+      shell: bash
+      id: target
+      env:
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        TARGET_REF: ${{ inputs.target-ref }}
+      run: |
+        if [[ ! "${TARGET_REF}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${TARGET_REF}" = -* ]]; then
+          echo "Unsafe or unsupported target ref: ${TARGET_REF}" >&2
+          exit 1
+        fi
+        if [[ ! "${DEFAULT_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${DEFAULT_BRANCH}" = -* ]]; then
+          echo "Unsafe or unsupported default branch: ${DEFAULT_BRANCH}" >&2
+          exit 1
+        fi
+
+        TARGET_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_REF}" --jq '.sha')
+        if [[ ! "${TARGET_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "GitHub returned an invalid commit SHA for ${TARGET_REF}." >&2
+          exit 1
+        fi
+        echo "ref=${TARGET_REF}" >> "${GITHUB_OUTPUT}"
+        echo "sha=${TARGET_SHA}" >> "${GITHUB_OUTPUT}"
+        echo "Target: ${TARGET_REF} (${TARGET_SHA})" >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: Determine previous release
+      shell: bash
+      id: previous-release
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TARGET_REF: ${{ steps.target.outputs.ref }}
+      run: |
+        TAGS=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq '.[].tag_name')
+        PREVIOUS_RELEASE=""
+        FOUND=false
+
+        while IFS= read -r tag; do
+          if [ "${FOUND}" = "true" ]; then
+            PREVIOUS_RELEASE="${tag}"
+            break
+          fi
+          if [ "${tag}" = "${TARGET_REF}" ]; then
+            FOUND=true
+          fi
+        done <<< "${TAGS}"
+
+        if [ -n "${PREVIOUS_RELEASE}" ] && [[ "${PREVIOUS_RELEASE}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "value=${PREVIOUS_RELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "Previous release: ${PREVIOUS_RELEASE}" >> "${GITHUB_STEP_SUMMARY}"
+        else
+          echo "value=" >> "${GITHUB_OUTPUT}"
+          echo "Previous release: not resolved" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+    - name: Require configured pull request label
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REQUIRED_LABEL: ${{ inputs.pull-request-label }}
+      run: |
+        MATCHING_LABELS=$(gh api "repos/${GITHUB_REPOSITORY}/labels" \
+          --paginate \
+          --jq '.[] | select(.name == env.REQUIRED_LABEL) | .name')
+        if [ "${MATCHING_LABELS}" != "${REQUIRED_LABEL}" ]; then
+          echo "The required repository label '${REQUIRED_LABEL}' does not exist." >&2
+          exit 1
+        fi
+
+    - name: Record existing runbook pull requests
+      shell: bash
+      id: existing-prs
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        EXISTING_PR_NUMBERS=$(gh pr list \
+          --state open \
+          --limit 200 \
+          --json number \
+          | jq --compact-output '[.[].number]')
+        echo "numbers=${EXISTING_PR_NUMBERS}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run Koda runbook maintainer
+      id: cairn
+      uses: LedgerHQ/cairn@main
+      with:
+        workflow: koda
+        github-context: "true"
+        url: ${{ inputs.cairn-url }}
+        token: ${{ inputs.cairn-token }}
+        wait: "true"
+        timeout: "1800"
+        input: |-
+          prompt: '@${{ inputs.toolkit-root }}/agent/prompts/runbook-maintainer.md'
+          maxIterations: 300
+          interpolate:
+            REPOSITORY: "${{ github.repository }}"
+            TARGET_REF: "${{ steps.target.outputs.ref }}"
+            TARGET_SHA: "${{ steps.target.outputs.sha }}"
+            PREVIOUS_RELEASE: "${{ steps.previous-release.outputs.value }}"
+            DEFAULT_BRANCH: "${{ inputs.default-branch }}"
+            RUNBOOK_CONFIG: "${{ inputs.config-path }}"
+            TOOLKIT_ROOT: "${{ inputs.toolkit-root }}"
+            TOOLKIT_REPOSITORY: "${{ inputs.toolkit-repository }}"
+            TOOLKIT_REF: "${{ inputs.toolkit-ref }}"
+
+    - name: Find a newly created runbook pull request
+      shell: bash
+      id: created-pr
+      env:
+        EXISTING_PR_NUMBERS: ${{ steps.existing-prs.outputs.numbers }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        TARGET_REF: ${{ steps.target.outputs.ref }}
+      run: |
+        EXPECTED_TITLE="docs: maintain service runbook for ${TARGET_REF}"
+        OPEN_PULL_REQUESTS=$(gh pr list \
+          --state open \
+          --limit 200 \
+          --json number,url,isDraft,title,headRefName)
+        NEW_PULL_REQUESTS=$(jq --compact-output \
+          --arg title "${EXPECTED_TITLE}" \
+          --argjson existing "${EXISTING_PR_NUMBERS}" \
+          '[.[]
+            | select(.title == $title)
+            | select(.headRefName | startswith("koda/runbook-"))
+            | .number as $number
+            | select(($existing | index($number)) == null)]' \
+          <<< "${OPEN_PULL_REQUESTS}")
+        PR_COUNT=$(jq 'length' <<< "${NEW_PULL_REQUESTS}")
+
+        if [ "${PR_COUNT}" -eq 0 ]; then
+          echo "created=false" >> "${GITHUB_OUTPUT}"
+          echo "No new runbook pull request was created." >> "${GITHUB_STEP_SUMMARY}"
+          exit 0
+        fi
+        if [ "${PR_COUNT}" -ne 1 ]; then
+          echo "Expected one new runbook pull request, found ${PR_COUNT}." >&2
+          exit 1
+        fi
+        if [ "$(jq --raw-output '.[0].isDraft' <<< "${NEW_PULL_REQUESTS}")" != "true" ]; then
+          echo "The newly created runbook pull request is not a draft." >&2
+          exit 1
+        fi
+
+        PR_NUMBER=$(jq --raw-output '.[0].number' <<< "${NEW_PULL_REQUESTS}")
+        PR_URL=$(jq --raw-output '.[0].url' <<< "${NEW_PULL_REQUESTS}")
+        {
+          echo "created=true"
+          echo "number=${PR_NUMBER}"
+          echo "url=${PR_URL}"
+        } >> "${GITHUB_OUTPUT}"
+        echo "New draft runbook PR: ${PR_URL}" >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: Label the new runbook pull request
+      shell: bash
+      if: steps.created-pr.outputs.created == 'true'
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ steps.created-pr.outputs.number }}
+        RUNBOOK_LABEL: ${{ inputs.pull-request-label }}
+      run: gh pr edit "${PR_NUMBER}" --add-label "${RUNBOOK_LABEL}"
+
+    - name: Validate Slack notification destination
+      shell: bash
+      id: slack-destination
+      if: always() && steps.created-pr.outputs.created == 'true'
+      env:
+        SLACK_CHANNEL_ID: ${{ inputs.slack-channel-id }}
+      run: |
+        if [[ ! "${SLACK_CHANNEL_ID}" =~ ^[A-Z0-9]+$ ]]; then
+          echo "slack-channel-id must contain a Slack channel ID." >&2
+          exit 1
+        fi
+
+    - name: Ask Cairn to notify the owning team in Slack
+      if: >-
+        always() &&
+        steps.created-pr.outputs.created == 'true' &&
+        steps.slack-destination.outcome == 'success'
+      uses: LedgerHQ/cairn@main
+      with:
+        workflow: koda
+        github-context: "true"
+        url: ${{ inputs.cairn-url }}
+        token: ${{ inputs.cairn-token }}
+        wait: "true"
+        timeout: "300"
+        input: |-
+          prompt: '@${{ inputs.toolkit-root }}/agent/prompts/runbook-pr-notifier.md'
+          maxIterations: 20
+          interpolate:
+            REPOSITORY: "${{ github.repository }}"
+            TARGET_REF: "${{ steps.target.outputs.ref }}"
+            PR_NUMBER: "${{ steps.created-pr.outputs.number }}"
+            PR_URL: "${{ steps.created-pr.outputs.url }}"
+            SLACK_CHANNEL_ID: "${{ inputs.slack-channel-id }}"
+
+    - name: Summarize completion
+      shell: bash
+      if: always()
+      env:
+        CAIRN_OUTCOME: ${{ steps.cairn.outcome }}
+      run: |
+        if [ "${CAIRN_OUTCOME}" = "success" ]; then
+          echo "Cairn completed the evidence-based runbook maintenance check." \
+            >> "${GITHUB_STEP_SUMMARY}"
+          echo "It creates a draft PR only when operational documentation changes materially." \
+            >> "${GITHUB_STEP_SUMMARY}"
+        else
+          echo "Cairn did not complete the runbook maintenance check successfully." \
+            >> "${GITHUB_STEP_SUMMARY}"
+        fi
